@@ -3,12 +3,13 @@ package framework.exts
 import com.raquo.airstream.custom.CustomSource
 import framework.api.FrameworkHeaders
 import framework.api.FrameworkEndpoints
-import framework.data.{AppBaseUri, EndpointRealtime, FrameworkDateTime}
+import framework.data.{AppBaseUri, EndpointRealtime, FrameworkDateTime, LongPollResponse}
 import framework.prelude.sttpClientInterpreter
 import framework.sourcecode.DefinedAt
 import framework.tapir.capabilities.ServerSentEvents
 import framework.utils.{
   EndpointRealtimeStreamBuilder,
+  LongPollConnection,
   NetworkError,
   NetworkOrEndpointError,
   PrettyPrintDuration,
@@ -309,9 +310,66 @@ extension [F[_], SecurityInput, Input, Output, AuthError, Requirements](
   }
 }
 
+extension [SecurityInput, Input, AuthError, Requirements](
+  e: Endpoint[SecurityInput, Input, AuthError, LongPollResponse, Requirements]
+) {
+
+  /** Connects to [[EndpointRealtime.longPoll]].
+    *
+    * A reconnect (see [[OnRealtimeStreamError]]) starts a new long-polling session.
+    */
+  def toLongPollAsSSEStream[Output]: EndpointRealtimeStreamBuilder[SecurityInput, Input, Output] = new {
+    override def raw(
+      securityParams: SecurityInput,
+      params: Input,
+      now: () => FrameworkDateTime = FrameworkDateTime.now,
+      reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, MessageEvent]] = Some(
+        OnRealtimeStreamError.default[SecurityInput, Input, MessageEvent]
+      ),
+      withCredentials: Boolean = false,
+    )(using baseUri: AppBaseUri, definedAt: DefinedAt): EventStream[MessageEvent] = {
+      def createUri(securityParams: SecurityInput, params: Input) =
+        e.toReq(securityParams, params, now()).uri
+
+      def createConnection(uri: Uri)(onEvent: MessageEvent => Unit, onEnd: Event => Unit) = {
+        log.debug(s"Creating long-polling stream for $uri")
+        LongPollConnection(
+          uri,
+          prepareUri = LongPollConnection.withClientRequestTracing(_, now),
+          withCredentials = withCredentials,
+          retryDelays = LongPollConnection.defaultRetryDelays,
+          onEvent = onEvent,
+          onEnd = onEnd,
+        )
+      }
+
+      rawImpl(
+        securityParams,
+        params,
+        reconnectOnError,
+        createUri,
+        uri => EventStream.fromLongPoll(createConnection(uri)),
+        uri => EventStream.fromLongPollEither(createConnection(uri)),
+      )
+    }
+  }
+}
+
 extension [F[_], SecurityInput, Input, Output, AuthError, Requirements](
   e: EndpointRealtime[F, SecurityInput, Input, Output, AuthError, Requirements]
 ) {
+
+  /** Returns the builder for the specified transport. */
+  def toRealtimeStream(
+    transport: EndpointRealtime.Transport
+  ): EndpointRealtimeStreamBuilder[SecurityInput, Input, Output] =
+    transport match {
+      case EndpointRealtime.Transport.ServerSentEvents => e.sse.toSSEStream
+      case EndpointRealtime.Transport.WebSocket        => e.webSocketAsSSE.toWsAsSSEStream
+      case EndpointRealtime.Transport.LongPolling      => e.longPoll.toLongPollAsSSEStream[Output]
+    }
+
+  /** Returns the builder for the specified mode. */
   def toRealtimeStream(
     mode: EndpointRealtime.ClientConnectionMode
   )(using
@@ -319,11 +377,14 @@ extension [F[_], SecurityInput, Input, Output, AuthError, Requirements](
     transportProbe: FrameworkEndpoints.RealtimeTransportProbe,
   ): EndpointRealtimeStreamBuilder[SecurityInput, Input, Output] =
     mode match {
-      case EndpointRealtime.ClientConnectionMode.ServerSentEvents => e.sse.toSSEStream
-      case EndpointRealtime.ClientConnectionMode.WebSocket        => e.webSocketAsSSE.toWsAsSSEStream
-      case EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(None) |
-          EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(Some(_)) =>
-        // Auto mode: probe both transports and then use the selected one.
-        EndpointRealtimeStreamBuilder.withFallback(e, callbacks)
+      case EndpointRealtime.ClientConnectionMode.ServerSentEvents =>
+        e.toRealtimeStream(EndpointRealtime.Transport.ServerSentEvents)
+      case EndpointRealtime.ClientConnectionMode.WebSocket =>
+        e.toRealtimeStream(EndpointRealtime.Transport.WebSocket)
+      case EndpointRealtime.ClientConnectionMode.LongPolling =>
+        e.toRealtimeStream(EndpointRealtime.Transport.LongPolling)
+      case EndpointRealtime.ClientConnectionMode.Auto(pinned) =>
+        // Auto mode: probe the transports (unless pinned) and then use the selected one, falling back if it fails.
+        EndpointRealtimeStreamBuilder.withFallback(e, callbacks, pinned)
     }
 }

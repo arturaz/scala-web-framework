@@ -11,7 +11,7 @@ class FrameworkEndpoints(
   val RootPath: EndpointInput.FixedPath[Unit]
 ) extends FrameworkEndpoints.RealtimeTransportProbe {
 
-  /** Unauthenticated endpoint the client probes to select the transport (SSE or WebSocket). */
+  /** Unauthenticated endpoint the client probes to select the transport (SSE, WebSocket or long polling). */
   val realtimeTransportProbe: EndpointRealtime[IO, Unit, Unit, FrameworkDateTime, Unit, Any] =
     endpoint.get
       .in(RootPath / "framework" / "realtime-transport-probe")

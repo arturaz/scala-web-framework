@@ -1,17 +1,15 @@
 package framework.utils
 
-import cats.derived.*
 import framework.api.{FrameworkEndpoints, FrameworkHeaders}
 import framework.data.{AppBaseUri, EndpointRealtime, FrameworkDateTime}
+import framework.data.EndpointRealtime.{ClientConnectionMode, Transport}
 import framework.exts.*
 import framework.exts.OnRealtimeStreamError.OnErrorAction
 import framework.sourcecode.DefinedAt
 import org.scalajs.dom.{Event, EventSource, EventSourceInit, MessageEvent, WebSocket}
 import sttp.model.Uri
 
-import scala.concurrent.Future
 import scala.concurrent.duration.*
-import scala.scalajs.js.JSON
 
 trait EndpointRealtimeStreamBuilder[SecurityInput, Input, Output] {
 
@@ -158,18 +156,18 @@ trait EndpointRealtimeStreamBuilder[SecurityInput, Input, Output] {
   }
 }
 
-/** Callbacks for SSE/WebSocket fallback lifecycle events. */
+/** Callbacks for transport fallback lifecycle events. */
 trait RealtimeFallbackCallbacks {
 
-  /** Called when SSE fails and we switch to WebSocket. */
-  def onFallbackToWebSocket(): Unit
+  /** Called when the connection falls back to a less preferred transport, or the probe selects one. */
+  def onFallbackTo(transport: Transport): Unit
 
   /** Called when SSE connection succeeds (first message received). */
   def onSSESuccess(): Unit
 }
 object RealtimeFallbackCallbacks {
   val noOp: RealtimeFallbackCallbacks = new RealtimeFallbackCallbacks {
-    def onFallbackToWebSocket(): Unit = ()
+    def onFallbackTo(transport: Transport): Unit = ()
     def onSSESuccess(): Unit = ()
   }
 
@@ -178,26 +176,30 @@ object RealtimeFallbackCallbacks {
     * @param persistedVar
     *   The persisted var to update when fallback occurs or SSE succeeds.
     * @param recoveryTimeout
-    *   How long to stay on WebSocket before trying SSE again.
+    *   How long to stay on the fallback transport before probing again.
     * @param logger
     *   Logger for logging fallback events. Use [[JSLogger.noOp]] to disable logging.
     */
   def persisted(
-    persistedVar: PersistedVar[EndpointRealtime.ClientConnectionMode],
-    recoveryTimeout: FiniteDuration = EndpointRealtime.ClientConnectionMode.defaultRecoveryTimeout,
+    persistedVar: PersistedVar[ClientConnectionMode],
+    recoveryTimeout: FiniteDuration = ClientConnectionMode.defaultRecoveryTimeout,
     logger: JSLogger = JSLogger.noOp,
   ): RealtimeFallbackCallbacks = new RealtimeFallbackCallbacks {
-    def onFallbackToWebSocket(): Unit = {
+    def onFallbackTo(transport: Transport): Unit = {
       persistedVar.underlying.now() match {
-        case EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(_) =>
-          // Set forced WS mode for the recovery timeout
-          val tryAgainAt = FrameworkDateTime.now() + recoveryTimeout
-          logger.info(show"SSE failed, falling back to WebSocket. Will try SSE again at $tryAgainAt")
-          persistedVar.setAndPersist(
-            EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(Some(tryAgainAt))
-          )
-        case EndpointRealtime.ClientConnectionMode.ServerSentEvents |
-            EndpointRealtime.ClientConnectionMode.WebSocket =>
+        case ClientConnectionMode.Auto(pinned) =>
+          val now = FrameworkDateTime.now()
+          pinned match {
+            case Some(pinned) if pinned.transport == transport && pinned.until - now > Duration.Zero =>
+              // Already pinned, do not change the mode to not trigger reconnections.
+              ()
+            case Some(_) | None =>
+              val until = now + recoveryTimeout
+              logger.info(show"Falling back to $transport. Will probe the transports again at $until")
+              persistedVar.setAndPersist(ClientConnectionMode.Auto(Some(ClientConnectionMode.Pinned(transport, until))))
+          }
+        case ClientConnectionMode.ServerSentEvents | ClientConnectionMode.WebSocket |
+            ClientConnectionMode.LongPolling =>
           // Manual override, don't change
           ()
       }
@@ -205,13 +207,12 @@ object RealtimeFallbackCallbacks {
 
     def onSSESuccess(): Unit = {
       persistedVar.underlying.now() match {
-        case EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(Some(_)) =>
-          // SSE works again, clear the timestamp
-          logger.info("SSE connection succeeded, clearing forced WebSocket mode")
-          persistedVar.setAndPersist(EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(None))
-        case EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(None) |
-            EndpointRealtime.ClientConnectionMode.ServerSentEvents |
-            EndpointRealtime.ClientConnectionMode.WebSocket =>
+        case ClientConnectionMode.Auto(Some(_)) =>
+          // SSE works again, clear the pin
+          logger.info("SSE connection succeeded, clearing the pinned transport")
+          persistedVar.setAndPersist(ClientConnectionMode.Auto(None))
+        case ClientConnectionMode.Auto(None) | ClientConnectionMode.ServerSentEvents | ClientConnectionMode.WebSocket |
+            ClientConnectionMode.LongPolling =>
           // Already in normal mode or manual override, nothing to do
           ()
       }
@@ -220,22 +221,31 @@ object RealtimeFallbackCallbacks {
 }
 
 object EndpointRealtimeStreamBuilder {
-  private enum PreferredConnectionMode derives CanEqual, Show {
-    case ServerSentEvents
-    case WebSocket
-  }
 
-  /** Simple fallback handler to WebSockets for when establishing the SSE connection fails.
+  /** Connects using the best working transport, falling back SSE → WebSocket → long polling when the connection keeps
+    * failing.
     *
+    * Unless `pinned` is set, the transports are first probed using [[FrameworkEndpoints.RealtimeTransportProbe]]: SSE
+    * wins if it works, then WebSocket, then long polling. If nothing works, SSE is used and the normal reconnection
+    * logic applies.
+    *
+    * A transport falls back to the next one after `maxFailuresBeforeFallback` failures without receiving a message in
+    * between. A transport that has delivered messages is considered working, so a server restart does not cause a
+    * fallback.
+    *
+    * @param pinned
+    *   if set and not expired, skips probing and starts with the pinned transport.
     * @param logLevel
     *   when None no logging is performed
     */
   def withFallback[F[_], SecurityInput, Input, Output, AuthError, Requirements](
     e: EndpointRealtime[F, SecurityInput, Input, Output, AuthError, Requirements],
     callbacks: RealtimeFallbackCallbacks,
-    maxSseFailuresBeforeFallback: Int = 3,
+    pinned: Option[ClientConnectionMode.Pinned],
+    maxFailuresBeforeFallback: Int = 3,
     waitFor: Int => FiniteDuration = OnRealtimeStreamError.defaultWaitFor,
     minTimeWSProbeTakes: FiniteDuration = 1.second,
+    minTimeLongPollProbeTakes: FiniteDuration = 2.seconds,
     probeTimeout: FiniteDuration = 8.seconds,
     logLevel: Option[LogLevel] = Some(LogLevel.Debug),
   )(using
@@ -245,88 +255,109 @@ object EndpointRealtimeStreamBuilder {
       // Track whether we've notified SSE success for this connection
       private var sseSuccessNotified = false
 
-      private def probeConnectionMode(
+      private def probeTransport(
         now: () => FrameworkDateTime,
         withCredentials: Boolean,
-      )(using baseUri: AppBaseUri): IO[PreferredConnectionMode] = {
+      )(using baseUri: AppBaseUri): IO[Transport] = {
+        val probe = transportProbe.realtimeTransportProbe
         val timestamp = now()
         val (tracingName, tracingValue) = FrameworkHeaders.`X-Request-Started-At`(timestamp)
-        val sseUri =
-          transportProbe.realtimeTransportProbe.sse
-            .toReq((), timestamp)
-            .uri
-            .addParam(tracingName, tracingValue)
-            .toString
-        val wsUri = transportProbe.realtimeTransportProbe.webSocketAsSSE
-          .toReq((), timestamp)
-          .uri
-          .addParam(tracingName, tracingValue)
-          .toString
+        def uriFor(uri: Uri) = uri.addParam(tracingName, tracingValue)
+
+        val sseUri = uriFor(probe.sse.toReq((), timestamp).uri).toString
+        val wsUri = uriFor(probe.webSocketAsSSE.toReq((), timestamp).uri).toString
+        val longPollUri = probe.longPoll.toReq((), timestamp).uri
 
         val sseOptions = scala.scalajs.js.Dynamic
           .literal(withCredentials = withCredentials)
           .asInstanceOf[EventSourceInit]
 
-        val sseOutcomeIO =
-          EventStream
-            .fromDomEventSourceEither(EventSource(sseUri, sseOptions))
-            .map(_.toOption.as(PreferredConnectionMode.ServerSentEvents))
+        def outcome(stream: EventStream[Either[Event, MessageEvent]], transport: Transport, minTime: FiniteDuration) =
+          stream
+            .map(_.toOption.as(transport))
             .toIO
+            .flatMap {
+              case some @ Some(_) => IO.pure(some).takeAtLeast(minTime)
+              case None           => IO.pure(Option.empty[Transport])
+            }
 
-        val wsOutcomeIO = EventStream
-          .fromWebSocketEither(WebSocket(wsUri))
-          .map(_.toOption.as(PreferredConnectionMode.WebSocket))
-          .toIO
-          .flatMap {
-            case some @ Some(_) => IO.pure(some).takeAtLeast(minTimeWSProbeTakes)
-            case None           => IO.pure(Option.empty[PreferredConnectionMode])
-          }
+        val sseOutcomeIO =
+          outcome(
+            EventStream.fromDomEventSourceEither(EventSource(sseUri, sseOptions)),
+            Transport.ServerSentEvents,
+            Duration.Zero,
+          )
+        val wsOutcomeIO =
+          outcome(EventStream.fromWebSocketEither(WebSocket(wsUri)), Transport.WebSocket, minTimeWSProbeTakes)
+        val longPollOutcomeIO =
+          outcome(
+            EventStream.fromLongPollEither((onEvent, onEnd) =>
+              LongPollConnection(
+                longPollUri,
+                prepareUri = LongPollConnection.withClientRequestTracing(_, now),
+                withCredentials = withCredentials,
+                retryDelays = Nil,
+                onEvent = onEvent,
+                onEnd = onEnd,
+              )
+            ),
+            Transport.LongPolling,
+            minTimeLongPollProbeTakes,
+          )
 
-        val io = IO
-          .raceSome(sseOutcomeIO, wsOutcomeIO)
+        IO
+          .raceSome(sseOutcomeIO, IO.raceSome(wsOutcomeIO, longPollOutcomeIO))
           .flatTap {
-            case Some(mode) =>
+            case Some(transport) =>
               logLevel match {
-                case None        => IO.unit
-                case Some(level) => IO(log.at(level, show"SSE/WS tryout succeeded for $mode for ${e.showShort}"))
+                case None => IO.unit
+                case Some(level) =>
+                  IO(log.at(level, show"Transport probe succeeded for $transport for ${e.showShort}"))
               }
             case None => IO.unit
           }
           .flatMap {
             case None =>
               IO {
-                log.warning(show"SSE/WS tryout failed for both transports, defaulting to SSE for ${e.showShort}")
-                PreferredConnectionMode.ServerSentEvents
+                log.warning(show"Transport probe failed for all transports, defaulting to SSE for ${e.showShort}")
+                Transport.ServerSentEvents
               }
-            case Some(mode) =>
-              IO.pure(mode)
+            case Some(transport) =>
+              IO.pure(transport)
           }
           .timeoutTo(
             probeTimeout,
             IO {
               log.warning(
-                show"SSE/WS tryout timed out in ${probeTimeout.prettyForDebug}, defaulting to SSE for ${e.showShort}"
+                show"Transport probe timed out in ${probeTimeout.prettyForDebug}, defaulting to SSE for ${e.showShort}"
               )
-              PreferredConnectionMode.ServerSentEvents
+              Transport.ServerSentEvents
             },
           )
-
-        io
       }
 
-      private def sseStreamWithFallback(
+      /** Connects with `transport`, falling back to the next transport if it keeps failing. */
+      private def streamWithFallback(
+        transport: Transport,
         securityParams: SecurityInput,
         params: Input,
         now: () => FrameworkDateTime,
         reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, MessageEvent]],
         withCredentials: Boolean,
       )(using baseUri: AppBaseUri, definedAt: DefinedAt): EventStream[MessageEvent] = {
-        val sseReconnectOnError = new OnRealtimeStreamError[SecurityInput, Input, MessageEvent] {
+        val fallbackReconnectOnError = new OnRealtimeStreamError[SecurityInput, Input, MessageEvent] {
+          // Consecutive failures without receiving a message in between.
+          private var failuresWithoutMessage = 0
+
           override def onMessage(msg: MessageEvent): Unit = {
-            // First successful SSE message - notify callback
-            if (!sseSuccessNotified) {
-              sseSuccessNotified = true
-              callbacks.onSSESuccess()
+            failuresWithoutMessage = 0
+            transport match {
+              case Transport.ServerSentEvents if !sseSuccessNotified =>
+                // First successful SSE message - notify callback
+                sseSuccessNotified = true
+                callbacks.onSSESuccess()
+              case Transport.ServerSentEvents | Transport.WebSocket | Transport.LongPolling =>
+                ()
             }
             reconnectOnError.foreach(_.onMessage(msg))
           }
@@ -337,43 +368,43 @@ object EndpointRealtimeStreamBuilder {
             connectionIndex: Int,
             securityParams: SecurityInput,
             params: Input,
-          )(using
-            DefinedAt
-          ): OnErrorAction[SecurityInput, Input] = {
-            // connectionIndex: first failure is 0, then 1, ...
-            val failuresSoFar = connectionIndex + 1
+          )(using DefinedAt): OnErrorAction[SecurityInput, Input] = {
+            failuresWithoutMessage += 1
 
-            val delay = waitFor(connectionIndex)
-
-            def delayedWsStream = {
-              // Notify fallback when switching to WS
-              callbacks.onFallbackToWebSocket()
-              EventStream
-                .delay(delay.toMillis.toIntClamped)
-                .flatMapSwitch(_ =>
-                  e.webSocketAsSSE.toWsAsSSEStream.raw(securityParams, params, now, reconnectOnError, withCredentials)
-                )
-            }
-
-            reconnectOnError match {
-              case None =>
-                log.info(
-                  show"withFallback: reconnectOnError is None, reconnecting with WS in ${delay.prettyForDebug}"
-                )
-                OnRealtimeStreamError.OnErrorAction.ReconnectWith(delayedWsStream)
-              case Some(_) if failuresSoFar >= maxSseFailuresBeforeFallback =>
-                log.info(
-                  show"withFallback: failure at connection index $connectionIndex, " +
-                    show"reconnecting with WS in ${delay.prettyForDebug}"
-                )
-                OnRealtimeStreamError.OnErrorAction.ReconnectWith(delayedWsStream)
+            // Let the original handler decide the parameters (e.g. to resume from the last message) and the delay.
+            val action = reconnectOnError match {
+              case None => OnErrorAction.ReconnectAfter(securityParams, params, waitFor(connectionIndex))
               case Some(reconnectOnError) =>
                 reconnectOnError.onError(uri, error, connectionIndex, securityParams, params)
+            }
+
+            val shouldFallBack = reconnectOnError.isEmpty || failuresWithoutMessage >= maxFailuresBeforeFallback
+
+            (transport.fallback, action) match {
+              case (Some(next), OnErrorAction.ReconnectAfter(newSecurityParams, newParams, delay)) if shouldFallBack =>
+                log.info(
+                  show"withFallback: $failuresWithoutMessage failure(s) with $transport for ${e.showShort}, " +
+                    show"falling back to $next in ${delay.prettyForDebug}"
+                )
+                callbacks.onFallbackTo(next)
+                OnErrorAction.ReconnectWith(
+                  EventStream
+                    .delay(delay.toMillis.toIntClamped)
+                    .flatMapSwitch(_ =>
+                      streamWithFallback(next, newSecurityParams, newParams, now, reconnectOnError, withCredentials)
+                    )
+                )
+              case (_, _) if reconnectOnError.isEmpty =>
+                // The caller does not want reconnections and there is nothing to fall back to.
+                OnErrorAction.Stop
+              case (_, action) =>
+                action
             }
           }
         }
 
-        e.sse.toSSEStream.raw(securityParams, params, now, Some(sseReconnectOnError), withCredentials = withCredentials)
+        e.toRealtimeStream(transport)
+          .raw(securityParams, params, now, Some(fallbackReconnectOnError), withCredentials = withCredentials)
       }
 
       override def raw(
@@ -385,16 +416,19 @@ object EndpointRealtimeStreamBuilder {
       )(using baseUri: AppBaseUri, definedAt: DefinedAt): EventStream[MessageEvent] = {
         sseSuccessNotified = false
 
+        val startWith = pinned.filter(_.until - FrameworkDateTime.now() > Duration.Zero) match {
+          case Some(pinned) =>
+            IO.pure(pinned.transport)
+          case None =>
+            probeTransport(now, withCredentials).flatTap {
+              case Transport.ServerSentEvents                                => IO(callbacks.onSSESuccess())
+              case transport @ (Transport.WebSocket | Transport.LongPolling) => IO(callbacks.onFallbackTo(transport))
+            }
+        }
+
         EventStream
-          .fromFuture(probeConnectionMode(now, withCredentials).unsafeToFuture())
-          .flatMapSwitch {
-            case PreferredConnectionMode.ServerSentEvents =>
-              callbacks.onSSESuccess()
-              sseStreamWithFallback(securityParams, params, now, reconnectOnError, withCredentials)
-            case PreferredConnectionMode.WebSocket =>
-              callbacks.onFallbackToWebSocket()
-              e.webSocketAsSSE.toWsAsSSEStream.raw(securityParams, params, now, reconnectOnError, withCredentials)
-          }
+          .fromFuture(startWith.unsafeToFuture())
+          .flatMapSwitch(streamWithFallback(_, securityParams, params, now, reconnectOnError, withCredentials))
       }
     }
 }

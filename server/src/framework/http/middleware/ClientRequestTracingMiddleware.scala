@@ -35,7 +35,8 @@ object ClientRequestTracingMiddleware { self =>
     * @param spanName
     *   a function that returns a span name based on the request.
     * @param headerName
-    *   the name of the header that contains the client request time as a unix timestamp.
+    *   the name of the header that contains the client request time as a unix timestamp. When a request does not have
+    *   the header, a query parameter with the same name is used instead.
     * @param failOnInvalidHeader
     *   whether to fail the request if the header is not present.
     * @param service
@@ -71,7 +72,15 @@ object ClientRequestTracingMiddleware { self =>
 
         def getHeaderFromRequest = (req.headers.get(`headerName`).map(_.head), req)
 
-        def getHeader = if (isStreamingRequest) getHeaderFromQueryParameters else getHeaderFromRequest
+        // Streaming requests cannot send custom headers. Other requests can, but may use the query parameter instead to
+        // stay a CORS "simple request" without a preflight, as long polling does.
+        def getHeader =
+          if (isStreamingRequest) getHeaderFromQueryParameters
+          else
+            getHeaderFromRequest match {
+              case (None, _)            => getHeaderFromQueryParameters
+              case found @ (Some(_), _) => found
+            }
 
         // `OPTIONS` requests usually do not include custom headers from the browser, so just let them through.
         if (req.method == Method.OPTIONS) service(req)

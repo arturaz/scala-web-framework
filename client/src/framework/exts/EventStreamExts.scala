@@ -2,6 +2,7 @@ package framework.exts
 
 import com.raquo.airstream.custom.CustomSource
 import framework.sourcecode.DefinedAt
+import framework.utils.LongPollConnection
 import org.scalajs.dom.{ErrorEvent, EventSource, MessageEvent}
 
 import java.util.concurrent.TimeUnit
@@ -195,6 +196,51 @@ extension (obj: EventStream.type) {
       },
       stop = (_, evtSource) => {
         evtSource.close()
+      },
+    )
+  }
+
+  /** Creates an [[EventStream]] from a long-polling session which emits `Right([[MessageEvent]])` and then finally
+    * `Left([[Event]])` when the session ends or the requests keep failing, after which polling stops.
+    *
+    * @see
+    *   [[LongPollConnection]]
+    */
+  def fromLongPollEither(
+    create: (MessageEvent => Unit, Event => Unit) => LongPollConnection
+  ): EventStream[Either[Event, MessageEvent]] = {
+    fromCustomSourceWithSubscription(
+      start = (
+        fireValue: CustomSource.FireValue[Either[Event, MessageEvent]],
+        fireError,
+        getStartIndex,
+        getIsStarted,
+      ) => {
+        val connection = create(evt => fireValue(Right(evt)), evt => fireValue(Left(evt)))
+        connection.start()
+        connection
+      },
+      stop = (_, connection) => {
+        connection.stop()
+      },
+    )
+  }
+
+  /** As [[fromLongPollEither]] but emits an error when the session ends. */
+  def fromLongPoll(
+    create: (MessageEvent => Unit, Event => Unit) => LongPollConnection,
+    convertError: Event => Throwable = { evt =>
+      new Exception(s"An error occurred while getting events via long polling: ${JSON.stringify(evt, space = 2)}")
+    },
+  ): EventStream[MessageEvent] = {
+    fromCustomSourceWithSubscription(
+      start = (fireValue: CustomSource.FireValue[MessageEvent], fireError, getStartIndex, getIsStarted) => {
+        val connection = create(fireValue(_), evt => fireError(convertError(evt)))
+        connection.start()
+        connection
+      },
+      stop = (_, connection) => {
+        connection.stop()
       },
     )
   }

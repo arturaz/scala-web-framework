@@ -11,7 +11,13 @@ import cats.Show
 import cats.data.NonEmptyVector
 import scala.concurrent.duration.*
 
-/** A Tapir SSE endpoint that also has a websocket alternative. */
+/** An endpoint that streams events from the server, via SSE, WebSocket or long polling.
+  *
+  * @param longPoll
+  *   the long-polling alternative. Its query parameters are described by [[LongPollRequest]].
+  * @param outputCodec
+  *   encodes the events, the same way for all transports.
+  */
 case class EndpointRealtime[F[_]: Concurrent, SecurityInput, Input, Output, AuthError, -Requirements](
   sse: Endpoint[SecurityInput, Input, AuthError, Output, Requirements & ServerSentEvents],
   webSocket: Endpoint[
@@ -21,6 +27,8 @@ case class EndpointRealtime[F[_]: Concurrent, SecurityInput, Input, Output, Auth
     fs2.Pipe[F, Nothing, Output],
     Requirements & Fs2Streams[F] & WebSockets,
   ],
+  longPoll: Endpoint[SecurityInput, Input, AuthError, LongPollResponse, Requirements],
+  outputCodec: TapirCodec[String, Output, TapirCodecFormat.Json],
 ) {
 
   /** [[webSocket]] adapted to have the same output as [[sse]]. */
@@ -34,10 +42,29 @@ case class EndpointRealtime[F[_]: Concurrent, SecurityInput, Input, Output, Auth
     inputStream => inputStream.mergeHaltBoth(outputStream)
   )
 
-  def showShort = show"EndpointRealtime(${sse.showShort}, ${webSocket.showShort})"
+  def showShort =
+    show"EndpointRealtime(${sse.showShort}, ${webSocket.showShort}, ${longPoll.showShort})"
   override def toString(): String = showShort
 }
 object EndpointRealtime {
+
+  /** A way to receive server-sent events. */
+  enum Transport derives CanEqual, CirceCodec {
+    case ServerSentEvents
+    case WebSocket
+    case LongPolling
+
+    /** The transport to try when this one does not work, [[None]] if this is the last resort. */
+    def fallback: Option[Transport] = this match {
+      case ServerSentEvents => Some(WebSocket)
+      case WebSocket        => Some(LongPolling)
+      case LongPolling      => None
+    }
+  }
+  object Transport {
+    given Show[Transport] = Show.fromToString
+  }
+
   enum ClientConnectionMode derives CanEqual, CirceCodec {
 
     /** Connect via SSE. */
@@ -46,31 +73,40 @@ object EndpointRealtime {
     /** Connect via WebSocket. */
     case WebSocket
 
-    /** Connect via SSE as a primary way, falling back to WebSocket if the connection failed.
+    /** Connect via long polling. */
+    case LongPolling
+
+    /** Probe which transports work and use the best one, falling back SSE → WebSocket → long polling if the connection
+      * keeps failing.
       *
-      * @param trySSEAgainAt
-      *   If set, forces WebSocket until this time, then tries SSE again. [[None]] means normal behavior (try SSE
-      *   first).
+      * @param pinned
+      *   If set, skips probing and starts with the pinned transport until the specified time. [[None]] means normal
+      *   behavior (probe first).
       */
-    case SSEWithWebSocketFallback(trySSEAgainAt: Option[FrameworkDateTime] = None)
+    case Auto(pinned: Option[ClientConnectionMode.Pinned] = None)
   }
   object ClientConnectionMode {
     given Show[ClientConnectionMode] = Show.fromToString
 
-    /** The default recovery timeout after which SSE will be tried again. */
+    /** The default recovery timeout after which the transports will be probed again. */
     val defaultRecoveryTimeout: FiniteDuration = 1.hour
+
+    /** @see [[ClientConnectionMode.Auto]] */
+    final case class Pinned(transport: Transport, until: FrameworkDateTime) derives CanEqual, CirceCodec
   }
 
-  /** Simplified enum for UI selection, without the timestamp parameter. */
+  /** Simplified enum for UI selection, without the parameters. */
   enum ClientConnectionModeKind derives CanEqual {
     case ServerSentEvents
     case WebSocket
-    case SSEWithWebSocketFallback
+    case LongPolling
+    case Auto
 
     def toMode: ClientConnectionMode = this match {
-      case ServerSentEvents         => ClientConnectionMode.ServerSentEvents
-      case WebSocket                => ClientConnectionMode.WebSocket
-      case SSEWithWebSocketFallback => ClientConnectionMode.SSEWithWebSocketFallback()
+      case ServerSentEvents => ClientConnectionMode.ServerSentEvents
+      case WebSocket        => ClientConnectionMode.WebSocket
+      case LongPolling      => ClientConnectionMode.LongPolling
+      case Auto             => ClientConnectionMode.Auto()
     }
   }
   object ClientConnectionModeKind {
@@ -79,9 +115,10 @@ object EndpointRealtime {
     val neValues: NonEmptyVector[ClientConnectionModeKind] = NonEmptyVector.fromVectorUnsafe(Vector(values*))
 
     def fromMode(mode: ClientConnectionMode): ClientConnectionModeKind = mode match {
-      case ClientConnectionMode.ServerSentEvents            => ServerSentEvents
-      case ClientConnectionMode.WebSocket                   => WebSocket
-      case ClientConnectionMode.SSEWithWebSocketFallback(_) => SSEWithWebSocketFallback
+      case ClientConnectionMode.ServerSentEvents => ServerSentEvents
+      case ClientConnectionMode.WebSocket        => WebSocket
+      case ClientConnectionMode.LongPolling      => LongPolling
+      case ClientConnectionMode.Auto(_)          => Auto
     }
   }
 }

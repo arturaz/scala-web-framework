@@ -15,7 +15,10 @@ import scala.annotation.targetName
 import sttp.tapir.Endpoint
 import sttp.tapir.server.http4s.RichHttp4sEndpoint
 import sttp.tapir.typelevel.ParamConcat
-import framework.data.EndpointRealtime
+import framework.api.FrameworkHeaders
+import framework.data.{EndpointRealtime, LongPollRequest, LongPollResponse}
+import framework.longpoll.{LongPollPrincipalKey, LongPolling}
+import sttp.monad.MonadError
 import sttp.tapir.EndpointServerLogicOps
 import framework.tapir.capabilities.ServerSentEvents
 
@@ -73,11 +76,17 @@ object ServerRouter {
     def webSocket[Context, F[_]](webSocket: WebSocketBuilder2[F] => ContextRoutes[Context, F]): Route[Context, F] =
       apply(regular = None, Some(webSocket))
 
-    def builderFor[Context, F[_]](interpreter: Http4sServerInterpreter[F])(using
+    def builderFor[Context, F[_]](interpreter: Http4sServerInterpreter[F], longPolling: LongPolling[F])(using
       ClassTag[Context]
-    ): Builder[Context, F] = Builder(interpreter)
+    ): Builder[Context, F] = Builder(interpreter, longPolling)
 
-    class Builder[Context, F[_]](val serverInterpreter: Http4sServerInterpreter[F])(using ClassTag[Context]) { self =>
+    /** @param longPolling
+      *   serves the long-polling alternatives of [[endpoint.realtime]].
+      */
+    class Builder[Context, F[_]](
+      val serverInterpreter: Http4sServerInterpreter[F],
+      val longPolling: LongPolling[F],
+    )(using ClassTag[Context]) { self =>
 
       /** Creates a regular route. */
       def regular(se: ServerEndpoint[Fs2Streams[F] & TapirHttp4sContext[Context], F]): Route[Context, F] =
@@ -120,7 +129,10 @@ object ServerRouter {
         ): Route[Context, F] =
           self.webSocket(build(endpoint.contextIn[Context]()))
 
-        /** Creates a server-sent events route with a websocket alternative.
+        /** Creates a server-sent events route with websocket and long-polling alternatives.
+          *
+          * The long-polling route runs the security logic on every poll, but the server logic only when a new session
+          * is started. See [[LongPolling]].
           *
           * Example:
           * ```
@@ -152,10 +164,59 @@ object ServerRouter {
             ERROR_OUTPUT,
             Stream[F, OUTPUT],
             R & Fs2Streams[F] & TapirHttp4sContext[Context],
-          ] => ServerEndpoint[Fs2Streams[F] & TapirHttp4sContext[Context], F],
+          ] => ServerEndpoint.Full[
+            SECURITY_INPUT,
+            PRINCIPAL,
+            inputConcat.Out,
+            ERROR_OUTPUT,
+            Stream[F, OUTPUT],
+            Fs2Streams[F] & TapirHttp4sContext[Context],
+            F,
+          ],
+        )(using
+          principalKey: LongPollPrincipalKey[PRINCIPAL],
+          getRequest: GetCurrentRequest[F],
+          monad: Monad[F],
         ): Route[Context, F] = {
+          val sseServerEndpoint = endpoint.sse.contextIn[Context]().pipe(toSSE).pipe(build)
+
+          val longPollEndpoint =
+            endpoint.longPoll
+              .contextIn[Context]()
+              // Requirements are a phantom type and long polling needs nothing more than SSE does.
+              .asInstanceOf[Endpoint[
+                SECURITY_INPUT,
+                inputConcat.Out,
+                ERROR_OUTPUT,
+                LongPollResponse,
+                Fs2Streams[F] & TapirHttp4sContext[Context],
+              ]]
+          val longPollServerEndpoint = ServerEndpoint(
+            longPollEndpoint,
+            sseServerEndpoint.securityLogic,
+            logic = (monadError: MonadError[F]) =>
+              (principal: PRINCIPAL) =>
+                (input: inputConcat.Out) =>
+                  for {
+                    req <- getRequest.get
+                    params = req.uri.query.pairs.map { case (k, v) => (k, v.getOrElse("")) }
+                    lpRequest = LongPollRequest.fromQueryParams(k => params.collectFirst { case (`k`, v) => v })
+                    owner = LongPolling.owner(
+                      principalKey.key(principal),
+                      req.uri.path.renderString,
+                      params.filterNot { case (k, _) => longPollIgnoredParams.contains(k) },
+                    )
+                    response <- longPolling.handle(owner, lpRequest)(
+                      sseServerEndpoint
+                        .logic(monadError)(principal)(input)
+                        .map(_.map(_.map(endpoint.outputCodec.encode)))
+                    )
+                  } yield response,
+          )
+
           Route.both(
-            regular = endpoint.sse.contextIn[Context]().pipe(toSSE).pipe(build).pipe(serverInterpreter.toContextRoutes),
+            regular = serverInterpreter.toContextRoutes(sseServerEndpoint) <+>
+              serverInterpreter.toContextRoutes(longPollServerEndpoint),
             webSocket = endpoint.webSocketAsSSE
               .contextIn[Context]()
               .relaxRequirements[R & Fs2Streams[F] & TapirHttp4sContext[Context]]
@@ -163,6 +224,10 @@ object ServerRouter {
               .pipe(serverInterpreter.toContextWebSocketRoutes),
           )
         }
+
+        /** Query parameters that are not a part of the long-polling session's identity. */
+        private val longPollIgnoredParams: Set[String] =
+          Set(LongPollRequest.SessionParam, LongPollRequest.AckParam, FrameworkHeaders.`X-Request-Started-At`.Name)
       }
     }
   }

@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import framework.config.HttpConfig
 import framework.data.{FrameworkDateTime, InsufficientPermissionsException}
 import framework.http.middleware.*
+import framework.longpoll.LongPolling
 import framework.prelude.*
 import fs2.io.net.tls.TLSContext
 import io.circe.Json
@@ -120,12 +121,15 @@ object FrameworkHttpServer {
     *   middleware that applies common security practices.
     * @param withClientTracing
     *   whether to apply [[ClientRequestTracingMiddleware]].
+    * @param longPolling
+    *   serves the long-polling alternatives of SSE endpoints, see [[LongPolling.resource]].
     * @param finalMiddleware
     *   middleware that is applied last for both `createRoutes` and `extraRoutes`.
     */
   def serverResource[Context](
     cfg: HttpConfig,
     contextMiddleware: ContextMiddleware[IO, Context],
+    longPolling: LongPolling[IO],
     makeRoutes: GetCurrentRequest[IO] ?=> ServerRouter.Route.Builder[Context, IO] => ServerRouter.Routes[Context, IO],
     otelMiddlewareBuilder: ServerMiddleware.Builder[IO],
     makeExtraRoutes: Http4sServerInterpreter[IO] => HttpRoutes[IO],
@@ -190,7 +194,7 @@ object FrameworkHttpServer {
       metricsMiddleware = Metrics(metricsOps)
       routesPipeline = makeRoutesPipeline(otelMiddleware, metricsMiddleware, currentReq)
       contextAndRoutesPipeline = contextMiddleware.andThen(routesPipeline(clientTracingMiddleware))
-      routes = makeRoutes(using currentReq)(ServerRouter.Route.builderFor(serverInterpreter))
+      routes = makeRoutes(using currentReq)(ServerRouter.Route.builderFor(serverInterpreter, longPolling))
       maybeRegularCtxRoutes = routes.regular.map(contextAndRoutesPipeline)
       extraRoutes = routesPipeline(None)(makeExtraRoutes(serverInterpreter))
       // Extra routes (health checks, etc.) are tried first because they don't require client tracing headers.
