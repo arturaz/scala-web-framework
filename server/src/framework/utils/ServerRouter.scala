@@ -15,7 +15,7 @@ import scala.annotation.targetName
 import sttp.tapir.Endpoint
 import sttp.tapir.server.http4s.RichHttp4sEndpoint
 import sttp.tapir.typelevel.ParamConcat
-import framework.data.EndpointSSEWithWS
+import framework.data.EndpointRealtime
 import sttp.tapir.EndpointServerLogicOps
 import framework.tapir.capabilities.ServerSentEvents
 
@@ -36,7 +36,7 @@ import framework.tapir.capabilities.ServerSentEvents
   *              .serverSecurityLogicPure(app.auth.Authenticator.authenticated)
   *              .serverLogicSuccess(app.endpoints.UsersMe.apply)
   *          ),
-  *          builder.endpoint.sseWithWs(Endpoints.AppUpdates.unauthenticated)(
+  *          builder.endpoint.realtime(Endpoints.AppUpdates.unauthenticated)(
   *            toSSE = _.toSSEJson[IO](sseKeepAlive),
   *            build = _.serverLogicSuccessPure(app.endpoints.AppUpdates.forUnauthenticated),
   *          ),
@@ -124,14 +124,14 @@ object ServerRouter {
           *
           * Example:
           * ```
-          * builder.endpoint.sseWithWs(Endpoints.AppUpdates.unauthenticated)(
+          * builder.endpoint.realtime(Endpoints.AppUpdates.unauthenticated)(
           *   toSSE = _.toSSEJson[IO](sseKeepAlive),
           *   build = _.serverLogicSuccessPure(app.endpoints.AppUpdates.forUnauthenticated),
           * )
           * ```
           */
-        def sseWithWs[SECURITY_INPUT, INPUT, ERROR_OUTPUT, OUTPUT, R](
-          endpoint: EndpointSSEWithWS[F, SECURITY_INPUT, INPUT, OUTPUT, ERROR_OUTPUT, R]
+        def realtime[SECURITY_INPUT, INPUT, ERROR_OUTPUT, OUTPUT, R](
+          endpoint: EndpointRealtime[F, SECURITY_INPUT, INPUT, OUTPUT, ERROR_OUTPUT, R]
         )(using inputConcat: ParamConcat[INPUT, Context])[PRINCIPAL](
           toSSE: Endpoint[
             SECURITY_INPUT,

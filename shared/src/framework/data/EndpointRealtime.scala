@@ -12,7 +12,7 @@ import cats.data.NonEmptyVector
 import scala.concurrent.duration.*
 
 /** A Tapir SSE endpoint that also has a websocket alternative. */
-case class EndpointSSEWithWS[F[_]: Concurrent, SecurityInput, Input, Output, AuthError, -Requirements](
+case class EndpointRealtime[F[_]: Concurrent, SecurityInput, Input, Output, AuthError, -Requirements](
   sse: Endpoint[SecurityInput, Input, AuthError, Output, Requirements & ServerSentEvents],
   webSocket: Endpoint[
     SecurityInput,
@@ -34,10 +34,10 @@ case class EndpointSSEWithWS[F[_]: Concurrent, SecurityInput, Input, Output, Aut
     inputStream => inputStream.mergeHaltBoth(outputStream)
   )
 
-  def showShort = show"EndpointSSEWithWS(${sse.showShort}, ${webSocket.showShort})"
+  def showShort = show"EndpointRealtime(${sse.showShort}, ${webSocket.showShort})"
   override def toString(): String = showShort
 }
-object EndpointSSEWithWS {
+object EndpointRealtime {
   enum ClientConnectionMode derives CanEqual, CirceCodec {
 
     /** Connect via SSE. */

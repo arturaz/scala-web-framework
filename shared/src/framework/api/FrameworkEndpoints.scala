@@ -1,6 +1,6 @@
 package framework.api
 
-import framework.data.{EndpointSSEWithWS, FrameworkDateTime}
+import framework.data.{EndpointRealtime, FrameworkDateTime}
 import framework.exts.*
 import framework.prelude.{*, given}
 import framework.tapir.FrameworkTapir.circeCodec
@@ -9,16 +9,16 @@ import sttp.tapir.{endpoint, stringToPath, EndpointInput}
 /** Framework-level endpoints that are not domain-specific to the app. */
 class FrameworkEndpoints(
   val RootPath: EndpointInput.FixedPath[Unit]
-) extends FrameworkEndpoints.SseConnectionTryout {
+) extends FrameworkEndpoints.RealtimeTransportProbe {
 
-  /** Unauthenticated connectivity tryout endpoint for selecting SSE vs WebSocket transport on the client. */
-  val sseConnectionTryout: EndpointSSEWithWS[IO, Unit, Unit, FrameworkDateTime, Unit, Any] =
+  /** Unauthenticated endpoint the client probes to select the transport (SSE or WebSocket). */
+  val realtimeTransportProbe: EndpointRealtime[IO, Unit, Unit, FrameworkDateTime, Unit, Any] =
     endpoint.get
-      .in(RootPath / "framework" / "sse-connection-tryout")
-      .serverSentEventsAndWebSocket[FrameworkDateTime]()
+      .in(RootPath / "framework" / "realtime-transport-probe")
+      .realtime[FrameworkDateTime]()
 }
 object FrameworkEndpoints {
-  trait SseConnectionTryout {
-    def sseConnectionTryout: EndpointSSEWithWS[IO, Unit, Unit, FrameworkDateTime, Unit, Any]
+  trait RealtimeTransportProbe {
+    def realtimeTransportProbe: EndpointRealtime[IO, Unit, Unit, FrameworkDateTime, Unit, Any]
   }
 }

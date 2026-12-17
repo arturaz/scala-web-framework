@@ -7,7 +7,7 @@ import io.scalaland.chimney.Transformer
 import sttp.tapir.*
 
 import java.nio.charset.StandardCharsets
-import framework.data.EndpointSSEWithWS
+import framework.data.EndpointRealtime
 import sttp.capabilities.fs2.Fs2Streams
 
 extension [SecurityInput, Input, Output, AuthError, Requirements](
@@ -68,14 +68,16 @@ extension [SecurityInput, Input, Output, AuthError, Requirements](
     * @param wsDiscriminatedBy
     *   the [[EndpointInput]] that discriminates the websocket from the SSE.
     */
-  def serverSentEventsAndWebSocket[Output2](wsDiscriminatedBy: EndpointInput[Unit] = "ws")(using
+  def realtime[Output2](wsDiscriminatedBy: EndpointInput[Unit] = "ws")(using
     codec: Codec[String, Output2, TapirCodecFormat.Json]
-  ): EndpointSSEWithWS[IO, SecurityInput, Input, Output2, AuthError, Requirements] =
-    EndpointSSEWithWS(
+  ): EndpointRealtime[IO, SecurityInput, Input, Output2, AuthError, Requirements] =
+    EndpointRealtime(
       sse = e.serverSentEvents[Output2],
       webSocket = e
         .in(wsDiscriminatedBy)
-        .withOutputPublic(webSocketBody[Nothing, TapirCodecFormat.Json, Output2, TapirCodecFormat.Json](Fs2Streams[IO])),
+        .withOutputPublic(
+          webSocketBody[Nothing, TapirCodecFormat.Json, Output2, TapirCodecFormat.Json](Fs2Streams[IO])
+        ),
     )
 
   /** Relaxes the requirements. */

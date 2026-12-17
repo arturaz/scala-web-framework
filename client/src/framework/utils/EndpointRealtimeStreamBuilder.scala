@@ -2,9 +2,9 @@ package framework.utils
 
 import cats.derived.*
 import framework.api.{FrameworkEndpoints, FrameworkHeaders}
-import framework.data.{AppBaseUri, EndpointSSEWithWS, FrameworkDateTime}
+import framework.data.{AppBaseUri, EndpointRealtime, FrameworkDateTime}
 import framework.exts.*
-import framework.exts.OnSSEStreamError.OnErrorAction
+import framework.exts.OnRealtimeStreamError.OnErrorAction
 import framework.sourcecode.DefinedAt
 import org.scalajs.dom.{Event, EventSource, EventSourceInit, MessageEvent, WebSocket}
 import sttp.model.Uri
@@ -13,14 +13,14 @@ import scala.concurrent.Future
 import scala.concurrent.duration.*
 import scala.scalajs.js.JSON
 
-trait ToSSEStreamBuilder[SecurityInput, Input, Output] {
+trait EndpointRealtimeStreamBuilder[SecurityInput, Input, Output] {
 
   /** Implementation helper for [[raw]]. */
   protected def rawImpl(
     securityParams: SecurityInput,
     params: Input,
-    reconnectOnError: Option[OnSSEStreamError[SecurityInput, Input, MessageEvent]] = Some(
-      OnSSEStreamError.default[SecurityInput, Input, MessageEvent]
+    reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, MessageEvent]] = Some(
+      OnRealtimeStreamError.default[SecurityInput, Input, MessageEvent]
     ),
     createUri: (SecurityInput, Input) => Uri,
     createEventStream: Uri => EventStream[MessageEvent],
@@ -42,15 +42,15 @@ trait ToSSEStreamBuilder[SecurityInput, Input, Output] {
 
             case Left(error) =>
               onError.onError(uri, error, index, securityParams, params)(using definedAt) match {
-                case OnSSEStreamError.OnErrorAction.ReconnectAfter(newSecurityParams, newParams, wait) =>
+                case OnRealtimeStreamError.OnErrorAction.ReconnectAfter(newSecurityParams, newParams, wait) =>
                   EventStream
                     .delay(wait.toMillis.toInt)
                     .flatMapSwitch(_ => stream(newSecurityParams, newParams, index + 1))
 
-                case OnSSEStreamError.OnErrorAction.ReconnectWith(stream) =>
+                case OnRealtimeStreamError.OnErrorAction.ReconnectWith(stream) =>
                   stream
 
-                case OnSSEStreamError.OnErrorAction.Stop =>
+                case OnRealtimeStreamError.OnErrorAction.Stop =>
                   EventStream.empty
               }
 
@@ -72,8 +72,8 @@ trait ToSSEStreamBuilder[SecurityInput, Input, Output] {
     securityParams: SecurityInput,
     params: Input,
     now: () => FrameworkDateTime = FrameworkDateTime.now,
-    reconnectOnError: Option[OnSSEStreamError[SecurityInput, Input, MessageEvent]] = Some(
-      OnSSEStreamError.default[SecurityInput, Input, MessageEvent]
+    reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, MessageEvent]] = Some(
+      OnRealtimeStreamError.default[SecurityInput, Input, MessageEvent]
     ),
     withCredentials: Boolean = false,
   )(using baseUri: AppBaseUri, definedAt: DefinedAt): EventStream[MessageEvent]
@@ -90,8 +90,8 @@ trait ToSSEStreamBuilder[SecurityInput, Input, Output] {
     params: Input,
     decode: String => Either[String, Output],
     now: () => FrameworkDateTime = FrameworkDateTime.now,
-    reconnectOnError: Option[OnSSEStreamError[SecurityInput, Input, (MessageEvent, Output)]] = Some(
-      OnSSEStreamError.default[SecurityInput, Input, (MessageEvent, Output)]
+    reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, (MessageEvent, Output)]] = Some(
+      OnRealtimeStreamError.default[SecurityInput, Input, (MessageEvent, Output)]
     ),
     withCredentials: Boolean = false,
   )(using
@@ -138,8 +138,8 @@ trait ToSSEStreamBuilder[SecurityInput, Input, Output] {
     securityParams: SecurityInput,
     params: Input,
     now: () => FrameworkDateTime = FrameworkDateTime.now,
-    reconnectOnError: Option[OnSSEStreamError[SecurityInput, Input, (MessageEvent, Output)]] = Some(
-      OnSSEStreamError.default[SecurityInput, Input, (MessageEvent, Output)]
+    reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, (MessageEvent, Output)]] = Some(
+      OnRealtimeStreamError.default[SecurityInput, Input, (MessageEvent, Output)]
     ),
     withCredentials: Boolean = false,
   )(using
@@ -159,7 +159,7 @@ trait ToSSEStreamBuilder[SecurityInput, Input, Output] {
 }
 
 /** Callbacks for SSE/WebSocket fallback lifecycle events. */
-trait SSEFallbackCallbacks {
+trait RealtimeFallbackCallbacks {
 
   /** Called when SSE fails and we switch to WebSocket. */
   def onFallbackToWebSocket(): Unit
@@ -167,8 +167,8 @@ trait SSEFallbackCallbacks {
   /** Called when SSE connection succeeds (first message received). */
   def onSSESuccess(): Unit
 }
-object SSEFallbackCallbacks {
-  val noOp: SSEFallbackCallbacks = new SSEFallbackCallbacks {
+object RealtimeFallbackCallbacks {
+  val noOp: RealtimeFallbackCallbacks = new RealtimeFallbackCallbacks {
     def onFallbackToWebSocket(): Unit = ()
     def onSSESuccess(): Unit = ()
   }
@@ -183,21 +183,21 @@ object SSEFallbackCallbacks {
     *   Logger for logging fallback events. Use [[JSLogger.noOp]] to disable logging.
     */
   def persisted(
-    persistedVar: PersistedVar[EndpointSSEWithWS.ClientConnectionMode],
-    recoveryTimeout: FiniteDuration = EndpointSSEWithWS.ClientConnectionMode.defaultRecoveryTimeout,
+    persistedVar: PersistedVar[EndpointRealtime.ClientConnectionMode],
+    recoveryTimeout: FiniteDuration = EndpointRealtime.ClientConnectionMode.defaultRecoveryTimeout,
     logger: JSLogger = JSLogger.noOp,
-  ): SSEFallbackCallbacks = new SSEFallbackCallbacks {
+  ): RealtimeFallbackCallbacks = new RealtimeFallbackCallbacks {
     def onFallbackToWebSocket(): Unit = {
       persistedVar.underlying.now() match {
-        case EndpointSSEWithWS.ClientConnectionMode.SSEWithWebSocketFallback(_) =>
+        case EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(_) =>
           // Set forced WS mode for the recovery timeout
           val tryAgainAt = FrameworkDateTime.now() + recoveryTimeout
           logger.info(show"SSE failed, falling back to WebSocket. Will try SSE again at $tryAgainAt")
           persistedVar.setAndPersist(
-            EndpointSSEWithWS.ClientConnectionMode.SSEWithWebSocketFallback(Some(tryAgainAt))
+            EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(Some(tryAgainAt))
           )
-        case EndpointSSEWithWS.ClientConnectionMode.ServerSentEvents |
-            EndpointSSEWithWS.ClientConnectionMode.WebSocket =>
+        case EndpointRealtime.ClientConnectionMode.ServerSentEvents |
+            EndpointRealtime.ClientConnectionMode.WebSocket =>
           // Manual override, don't change
           ()
       }
@@ -205,13 +205,13 @@ object SSEFallbackCallbacks {
 
     def onSSESuccess(): Unit = {
       persistedVar.underlying.now() match {
-        case EndpointSSEWithWS.ClientConnectionMode.SSEWithWebSocketFallback(Some(_)) =>
+        case EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(Some(_)) =>
           // SSE works again, clear the timestamp
           logger.info("SSE connection succeeded, clearing forced WebSocket mode")
-          persistedVar.setAndPersist(EndpointSSEWithWS.ClientConnectionMode.SSEWithWebSocketFallback(None))
-        case EndpointSSEWithWS.ClientConnectionMode.SSEWithWebSocketFallback(None) |
-            EndpointSSEWithWS.ClientConnectionMode.ServerSentEvents |
-            EndpointSSEWithWS.ClientConnectionMode.WebSocket =>
+          persistedVar.setAndPersist(EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(None))
+        case EndpointRealtime.ClientConnectionMode.SSEWithWebSocketFallback(None) |
+            EndpointRealtime.ClientConnectionMode.ServerSentEvents |
+            EndpointRealtime.ClientConnectionMode.WebSocket =>
           // Already in normal mode or manual override, nothing to do
           ()
       }
@@ -219,7 +219,7 @@ object SSEFallbackCallbacks {
   }
 }
 
-object ToSSEStreamBuilder {
+object EndpointRealtimeStreamBuilder {
   private enum PreferredConnectionMode derives CanEqual, Show {
     case ServerSentEvents
     case WebSocket
@@ -230,15 +230,17 @@ object ToSSEStreamBuilder {
     * @param logLevel
     *   when None no logging is performed
     */
-  def sseWithWebSocketFallback[F[_], SecurityInput, Input, Output, AuthError, Requirements](
-    e: EndpointSSEWithWS[F, SecurityInput, Input, Output, AuthError, Requirements],
-    callbacks: SSEFallbackCallbacks,
+  def withFallback[F[_], SecurityInput, Input, Output, AuthError, Requirements](
+    e: EndpointRealtime[F, SecurityInput, Input, Output, AuthError, Requirements],
+    callbacks: RealtimeFallbackCallbacks,
     maxSseFailuresBeforeFallback: Int = 3,
-    waitFor: Int => FiniteDuration = OnSSEStreamError.defaultWaitFor,
+    waitFor: Int => FiniteDuration = OnRealtimeStreamError.defaultWaitFor,
     minTimeWSProbeTakes: FiniteDuration = 1.second,
     probeTimeout: FiniteDuration = 8.seconds,
     logLevel: Option[LogLevel] = Some(LogLevel.Debug),
-  )(using connectionTryout: FrameworkEndpoints.SseConnectionTryout): ToSSEStreamBuilder[SecurityInput, Input, Output] =
+  )(using
+    transportProbe: FrameworkEndpoints.RealtimeTransportProbe
+  ): EndpointRealtimeStreamBuilder[SecurityInput, Input, Output] =
     new {
       // Track whether we've notified SSE success for this connection
       private var sseSuccessNotified = false
@@ -250,12 +252,12 @@ object ToSSEStreamBuilder {
         val timestamp = now()
         val (tracingName, tracingValue) = FrameworkHeaders.`X-Request-Started-At`(timestamp)
         val sseUri =
-          connectionTryout.sseConnectionTryout.sse
+          transportProbe.realtimeTransportProbe.sse
             .toReq((), timestamp)
             .uri
             .addParam(tracingName, tracingValue)
             .toString
-        val wsUri = connectionTryout.sseConnectionTryout.webSocketAsSSE
+        val wsUri = transportProbe.realtimeTransportProbe.webSocketAsSSE
           .toReq((), timestamp)
           .uri
           .addParam(tracingName, tracingValue)
@@ -316,10 +318,10 @@ object ToSSEStreamBuilder {
         securityParams: SecurityInput,
         params: Input,
         now: () => FrameworkDateTime,
-        reconnectOnError: Option[OnSSEStreamError[SecurityInput, Input, MessageEvent]],
+        reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, MessageEvent]],
         withCredentials: Boolean,
       )(using baseUri: AppBaseUri, definedAt: DefinedAt): EventStream[MessageEvent] = {
-        val sseReconnectOnError = new OnSSEStreamError[SecurityInput, Input, MessageEvent] {
+        val sseReconnectOnError = new OnRealtimeStreamError[SecurityInput, Input, MessageEvent] {
           override def onMessage(msg: MessageEvent): Unit = {
             // First successful SSE message - notify callback
             if (!sseSuccessNotified) {
@@ -356,15 +358,15 @@ object ToSSEStreamBuilder {
             reconnectOnError match {
               case None =>
                 log.info(
-                  show"sseWithWebSocketFallback: reconnectOnError is None, reconnecting with WS in ${delay.prettyForDebug}"
+                  show"withFallback: reconnectOnError is None, reconnecting with WS in ${delay.prettyForDebug}"
                 )
-                OnSSEStreamError.OnErrorAction.ReconnectWith(delayedWsStream)
+                OnRealtimeStreamError.OnErrorAction.ReconnectWith(delayedWsStream)
               case Some(_) if failuresSoFar >= maxSseFailuresBeforeFallback =>
                 log.info(
-                  show"sseWithWebSocketFallback: failure at connection index $connectionIndex, " +
+                  show"withFallback: failure at connection index $connectionIndex, " +
                     show"reconnecting with WS in ${delay.prettyForDebug}"
                 )
-                OnSSEStreamError.OnErrorAction.ReconnectWith(delayedWsStream)
+                OnRealtimeStreamError.OnErrorAction.ReconnectWith(delayedWsStream)
               case Some(reconnectOnError) =>
                 reconnectOnError.onError(uri, error, connectionIndex, securityParams, params)
             }
@@ -378,7 +380,7 @@ object ToSSEStreamBuilder {
         securityParams: SecurityInput,
         params: Input,
         now: () => FrameworkDateTime,
-        reconnectOnError: Option[OnSSEStreamError[SecurityInput, Input, MessageEvent]],
+        reconnectOnError: Option[OnRealtimeStreamError[SecurityInput, Input, MessageEvent]],
         withCredentials: Boolean,
       )(using baseUri: AppBaseUri, definedAt: DefinedAt): EventStream[MessageEvent] = {
         sseSuccessNotified = false
