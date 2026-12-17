@@ -85,7 +85,8 @@ extension [E, Output, Requirements >: Effect[IO]](
             // response are left as `DecodeError` so their full diagnostic detail is preserved.
             val normalizedBody: Either[NetworkOrEndpointError[E], Output] =
               response.body match {
-                case Left(NetworkOrEndpointError.NetworkError(NetworkError.DecodeError(failure))) if !response.isSuccess =>
+                case Left(NetworkOrEndpointError.NetworkError(NetworkError.DecodeError(failure)))
+                    if !response.isSuccess =>
                   val error = response.code match {
                     case StatusCode.TooManyRequests => NetworkError.RateLimited(failure)
                     case code                       => NetworkError.UnexpectedResponse(code, failure)

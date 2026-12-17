@@ -4,8 +4,8 @@ import framework.prelude.given // Show[ULID]
 import framework.utils.FrameworkTestSuite
 import jkugiya.ulid.ULID
 
-/** Unit tests for the [[RedisChannelLayout]] abstraction: that one layout drives both the concrete channel and
-  * its subscription patterns, and that the invalid states it is meant to rule out do not compile.
+/** Unit tests for the [[RedisChannelLayout]] abstraction: that one layout drives both the concrete channel and its
+  * subscription patterns, and that the invalid states it is meant to rule out do not compile.
   */
 class RedisChannelLayoutTest extends FrameworkTestSuite {
 

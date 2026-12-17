@@ -8,7 +8,15 @@ import com.raquo.laminar.api.L.*
 import com.raquo.laminar.inserters.DynamicInserter
 import com.raquo.laminar.modifiers.Modifier
 import com.raquo.laminar.nodes.{ChildNode, ReactiveElement, ReactiveHtmlElement}
-import framework.data.{AutocompleteData, FormFileHolder, FrameworkDate, FrameworkDateTime, MaybeCollection, MaybeSeq, MaybeSignal}
+import framework.data.{
+  AutocompleteData,
+  FormFileHolder,
+  FrameworkDate,
+  FrameworkDateTime,
+  MaybeCollection,
+  MaybeSeq,
+  MaybeSignal,
+}
 import framework.localization.{LocalizationSupport, LocalizedErrorMessages}
 import framework.sourcecode.DefinedAt
 import framework.utils.{FetchRequest, UpdatableSignal, ZoomedOwnerlessSignal}
@@ -432,7 +440,8 @@ object FormInput {
       inputType = "datetime-local",
       widthClass = "w-48",
       toStr = a => toDateTime.transform(a).ldt.format(dateTimeLocalFormatter),
-      fromStr = str => fromDateTime.transform(FrameworkDateTime(java.time.LocalDateTime.parse(str, dateTimeLocalFormatter))),
+      fromStr =
+        str => fromDateTime.transform(FrameworkDateTime(java.time.LocalDateTime.parse(str, dateTimeLocalFormatter))),
     )
 
   def dateTimeWithLabel[A](

@@ -16,7 +16,7 @@ object EnhanceTimeoutException {
             // Unfortunately `RedisCommandTimeoutException` does not have the `(message, cause)` constructor :(
             new Exception(
               s"Command '$name' timed out (attributes=${attributes.mkString("[", ", ", "]")}): ${ex.getMessage}",
-              ex
+              ex,
             )
           )
         )

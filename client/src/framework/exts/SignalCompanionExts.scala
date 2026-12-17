@@ -58,9 +58,13 @@ extension (obj: Signal.type) {
   ): Signal[AuthLoadingStatus[A]] = {
     Signal.fromFuture(future.value).map {
       case None | Some(Left(AuthenticatedNetworkRequestFailure.Aborted)) => AuthLoadingStatus.Loading
-      case Some(Left(AuthenticatedNetworkRequestFailure.NetworkOrEndpointError(NetworkOrEndpointError.NetworkError(_)))) =>
+      case Some(
+            Left(AuthenticatedNetworkRequestFailure.NetworkOrEndpointError(NetworkOrEndpointError.NetworkError(_)))
+          ) =>
         AuthLoadingStatus.NetworkError
-      case Some(Left(AuthenticatedNetworkRequestFailure.NetworkOrEndpointError(NetworkOrEndpointError.EndpointError(_)))) =>
+      case Some(
+            Left(AuthenticatedNetworkRequestFailure.NetworkOrEndpointError(NetworkOrEndpointError.EndpointError(_)))
+          ) =>
         AuthLoadingStatus.Unauthenticated
       case Some(Right(None))        => AuthLoadingStatus.NotFound
       case Some(Right(Some(value))) => AuthLoadingStatus.Loaded(value)
